@@ -1,0 +1,23 @@
+# What each week's run writes stays on the computer that ran it, so `git pull`
+# never collides with it (see "Updating this folder" in README.md).
+output/
+code/live/*
+!code/live/runs/
+code/live/runs/*
+!code/live/runs/boston/
+code/weekly/
+*.html
+
+# Models and backtests trained on BPHC's own sources hold their weekly rates
+# (pinned_rates.csv, predictions.csv): they stay on the BPHC computer.
+models/*/boston_*/
+
+# Local settings: real folder paths, SharePoint site and credentials. Never commit.
+*.local.*
+code/sharepoint/config.local.R
+
+# Python and OS clutter
+.venv/
+__pycache__/
+.ruff_cache/
+.DS_Store
