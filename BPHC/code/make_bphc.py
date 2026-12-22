@@ -1,6 +1,7 @@
 """Turn one archived live forecast into the BPHC tables and figures.
 
-    python make_bphc.py --origin path/to/live/2026_27/boston/2026-10-11 --out path/to/BPHC
+    python make_bphc.py --origin live/2026_27/boston/2026-10-11 --out ../output/dashboard
+    python make_bphc.py --origin live/2026_27/boston_maven_flu --out ../output/maven_flu   # newest week
 
 Inputs (all inside --origin, which `scripts/live_forecast.py` writes every week):
     forecast.csv            every model's forecast, 23 quantiles per row
@@ -17,6 +18,10 @@ Outputs (in --out):
     observed.csv            the observed rates, long format, with a Citywide row per week
     accuracy.csv            how close past forecasts came
     figures/citywide_forecast.png, figures/neighborhoods_forecast.png
+For BPHC's own sources (a city folder with source.json and population.csv, which
+prepare_sources.py writes), also:
+    forecast_2week_counts.csv   the forecast as expected case counts (rate x residents / 100,000)
+    observed_counts.csv         the observed case counts
 
 From another program:
     import make_bphc
@@ -39,7 +44,9 @@ import pandas as pd
 # --- vocabulary -------------------------------------------------------------------
 
 # Package model name -> the name BPHC sees. Order is the order of every table.
-MODELS = {"arima": "ARIMA", "lstm": "LSTM", "gnn_st": "GNN"}
+# "GNN" is the site's "Graph model"; the labels stay as they were so a pipeline
+# reading these tables keeps working.
+MODELS = {"arima": "ARIMA", "lstm": "LSTM", "colagnn": "Cola-GNN", "gnn_st": "GNN"}
 AVERAGE = "Average"
 REFERENCE = ("persistence", "Same as last week")
 CITYWIDE = "Citywide"
@@ -57,10 +64,12 @@ BANDS = {"estimate": "q0.500", "low95": "q0.025", "low50": "q0.250",
 FORECAST_COLUMNS = ["origin_date", "target_date", "weeks_ahead", "area", "model",
                     "estimate", "low95", "low50", "high50", "high95"]
 OBSERVED_COLUMNS = ["week", "area", "rate"]
+OBSERVED_COUNT_COLUMNS = ["week", "area", "count"]
 ACCURACY_COLUMNS = ["source", "season", "weeks_ahead", "scope", "model", "n_forecasts",
                     "avg_error", "wis", "wis_vs_last_week", "in_95_range", "in_50_range"]
 
 UNIT = "ILI emergency-department visits per 100,000 residents"
+UNIT_SHORT = "Visits per 100,000"
 
 
 class InputError(ValueError):
@@ -86,6 +95,45 @@ def read_forecast(path: Path) -> pd.DataFrame:
 
 def load_forecast(origin: Path) -> pd.DataFrame:
     return read_forecast(origin / "forecast.csv")
+
+
+def newest_week(origin: Path) -> Path:
+    """Accept a week folder, or a city folder holding weeks (newest wins)."""
+    if (origin / "meta.json").exists() or (origin / "forecast.csv").exists():
+        return origin
+    weeks = sorted(p for p in origin.glob("*") if (p / "meta.json").exists())
+    if not weeks:
+        raise InputError(f"{origin} is not an archived forecast folder (no meta.json), "
+                         "and holds none")
+    return weeks[-1]
+
+
+def source_folder(week: Path) -> Path | None:
+    """The city folder a forecast was made from (step 1's output): live/<city>/, beside
+    live/<season>/<city>/<week>/. None if it isn't there."""
+    meta = week / "meta.json"
+    city = json.loads(meta.read_text()).get("city") if meta.exists() else None
+    if not city or len(week.resolve().parents) < 3:
+        return None
+    folder = week.resolve().parents[2] / city
+    return folder if folder.is_dir() else None
+
+
+def source_info(week: Path) -> dict:
+    """What the numbers measure: source.json from prepare_sources.py for BPHC's own
+    sources, else the public dashboard's ILI rate. Adds "population" (a Series) when
+    the source has one, so forecasts can also be given as expected counts."""
+    folder = source_folder(week)
+    info = {"key": "dashboard", "label": "BPHC dashboard ILI", "measure": "ed_ili_rate",
+            "display": None, "unit": UNIT, "unit_short": UNIT_SHORT}
+    if folder is not None and (folder / "source.json").exists():
+        found = json.loads((folder / "source.json").read_text())
+        info.update(found, unit=found["display"]["unit"],
+                    unit_short=found["display"]["unit_short"])
+        pop = folder / "population.csv"
+        if pop.exists():
+            info["population"] = pd.read_csv(pop).set_index("area")["population"].astype(float)
+    return info
 
 
 def load_observed(origin: Path) -> pd.DataFrame:
@@ -198,7 +246,8 @@ def _order(frame: pd.DataFrame, areas: list[str]) -> pd.DataFrame:
 
 def forecast_table(fc: pd.DataFrame, models: list[str], weeks: int, areas: list[str]) -> pd.DataFrame:
     keys = ["origin_date", "target_date", "horizon", "area"]
-    part = fc[fc["model"].isin(models) & (fc["horizon"] <= weeks)][keys + ["model"] + QCOLS]
+    part = fc[fc["model"].isin(models + [REFERENCE[0]]) & (fc["horizon"] <= weeks)]
+    part = part[keys + ["model"] + QCOLS]
     part = add_average(part, models, keys)
     part = add_citywide(part, ["origin_date", "target_date", "horizon", "model"])
     part = _order(_label(part), areas)
@@ -213,6 +262,33 @@ def observed_table(observed: pd.DataFrame) -> pd.DataFrame:
     wide = observed.assign(**{CITYWIDE: observed.mean(axis=1, skipna=True)})
     out = wide.rename_axis("week").reset_index().melt("week", var_name="area", value_name="rate")
     return out.dropna(subset=["rate"])[OBSERVED_COLUMNS].reset_index(drop=True)
+
+
+def count_tables(forecast: pd.DataFrame, observed: pd.DataFrame,
+                 population: pd.Series) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """The forecast and the observations as case counts: rate x residents / 100,000.
+    Citywide is the sum of the neighborhoods (each range summed band by band, the
+    same "neighborhoods move together" reading as the citywide rate)."""
+    bands = ["estimate", "low95", "low50", "high50", "high95"]
+    hoods = forecast[forecast["area"] != CITYWIDE].copy()
+    scale = hoods["area"].map(population) / 100_000
+    if scale.isna().any():
+        raise InputError(f"population.csv lacks {sorted(set(hoods['area'][scale.isna()]))}")
+    hoods[bands] = hoods[bands].mul(scale, axis=0)
+    keys = ["origin_date", "target_date", "weeks_ahead", "model"]
+    city = hoods.groupby(keys, sort=False)[bands].sum().reset_index().assign(area=CITYWIDE)
+    fc = pd.concat([hoods, city], ignore_index=True)[FORECAST_COLUMNS]
+    order = {a: i for i, a in enumerate(list(dict.fromkeys(forecast["area"])))}
+    models = {m: i for i, m in enumerate(dict.fromkeys(forecast["model"]))}
+    fc = fc.sort_values(["weeks_ahead", "model", "area"],
+                        key=lambda c: c.map(models) if c.name == "model" else
+                        c.map(order) if c.name == "area" else c).reset_index(drop=True)
+    counts = observed.mul(population.reindex(observed.columns) / 100_000, axis=1).round()
+    counts[CITYWIDE] = counts.sum(axis=1, min_count=1)
+    obs = (counts.rename_axis("week").reset_index()
+           .melt("week", var_name="area", value_name="count").dropna(subset=["count"]))
+    obs["count"] = obs["count"].astype(int)
+    return fc, obs[OBSERVED_COUNT_COLUMNS].reset_index(drop=True)
 
 
 def _with_actuals(fc: pd.DataFrame, observed: pd.DataFrame) -> pd.DataFrame:
@@ -240,11 +316,16 @@ def accuracy_table(origin: Path, backtest: Path | None, observed: pd.DataFrame,
         notes.append("No backtest predictions found, so accuracy.csv has no backtest rows "
                      "(pass --backtest).")
 
-    live = []
+    live, short = [], []
     for folder in sorted(p for p in origin.parent.iterdir() if (p / "forecast.csv").exists()):
         frame = load_forecast(folder)
         if set(keep) <= set(frame["model"]):
             live.append(frame[frame["model"].isin(keep)])
+        else:
+            short.append(folder.name)
+    if short:
+        notes.append(f"Live accuracy leaves out {len(short)} week(s) forecast without every "
+                     f"model shown ({', '.join(short)}).")
     if live:
         lv = _with_actuals(pd.concat(live, ignore_index=True)[keys + ["model"] + QCOLS], observed)
         lv = lv[np.isfinite(lv["actual"])]
@@ -277,8 +358,7 @@ def build(origin: str | Path, *, backtest: str | Path | None = None,
     forecast lacks (made later from the same data). They must share its origin
     week, and each one is named in meta["notes"].
     """
-    origin = Path(origin)
-    models = list(models or MODELS)
+    origin = newest_week(Path(origin))
     meta_path = origin / "meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     fc = load_forecast(origin)
@@ -294,8 +374,18 @@ def build(origin: str | Path, *, backtest: str | Path | None = None,
         notes.append(f"{', '.join(MODELS.get(m, m) for m in sorted(set(more['model'])))} rows "
                      f"were added from {Path(extra).name}, made after the archived forecast "
                      "from the same data.")
+    if models is None:
+        # Every model the forecast has; weeks forecast before Cola-GNN was added have
+        # three, and the Average is then of those three (said in meta["notes"]).
+        models = [m for m in MODELS if m in set(fc["model"])]
+        absent = [MODELS[m] for m in MODELS if m not in models]
+        if absent:
+            notes.append(f"This forecast has no {', '.join(absent)} rows; the Average is of "
+                         f"the {len(models)} models it has.")
+    models = list(models)
     require_models(fc, models, str(origin / "forecast.csv"))
     observed = load_observed(origin)
+    info = source_info(origin)
     areas = list(observed.columns)
     if backtest is None and meta.get("backtest"):
         # meta.json stores the path relative to the package root, which is
@@ -308,11 +398,17 @@ def build(origin: str | Path, *, backtest: str | Path | None = None,
     notes += acc_notes
     forecast = forecast_table(fc, models, weeks, areas)
     _check(forecast)
-    return {"forecast": forecast, "observed": observed_table(observed), "accuracy": accuracy,
-            "meta": {"origin": str(fc["origin_date"].max().date()), "city": meta.get("label", ""),
-                     "unit": UNIT, "models": [MODELS.get(m, m) for m in models] + [AVERAGE],
-                     "issued": meta.get("issued"), "notes": notes,
-                     "backtest_seasons": meta.get("backtest_seasons")}}
+    tables = {"forecast": forecast, "observed": observed_table(observed), "accuracy": accuracy,
+              "meta": {"origin": str(fc["origin_date"].max().date()), "city": meta.get("label", ""),
+                       "source": info["label"], "measure": info["measure"],
+                       "unit": info["unit"], "unit_short": info["unit_short"],
+                       "models": [MODELS.get(m, m) for m in models] + [AVERAGE, REFERENCE[1]],
+                       "issued": meta.get("issued"), "notes": notes,
+                       "backtest_seasons": meta.get("backtest_seasons")}}
+    if info.get("population") is not None:
+        tables["forecast_counts"], tables["observed_counts"] = count_tables(
+            forecast, observed, info["population"])
+    return tables
 
 
 def _check(forecast: pd.DataFrame) -> None:
@@ -332,7 +428,10 @@ def write(tables: dict, out: str | Path, *, figures: bool = True,
     out.mkdir(parents=True, exist_ok=True)
     written = []
     for name, file in (("forecast", "forecast_2week.csv"), ("observed", "observed.csv"),
-                       ("accuracy", "accuracy.csv")):
+                       ("accuracy", "accuracy.csv"), ("forecast_counts", "forecast_2week_counts.csv"),
+                       ("observed_counts", "observed_counts.csv")):
+        if name not in tables:
+            continue
         path = out / file
         tables[name].to_csv(path, index=False, float_format="%.3f", date_format="%Y-%m-%d")
         written.append(path)
@@ -351,13 +450,15 @@ def write(tables: dict, out: str | Path, *, figures: bool = True,
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--origin", required=True, type=Path,
-                        help="an archived forecast folder, e.g. live/2026_27/boston/2026-10-11")
-    parser.add_argument("--out", required=True, type=Path, help="where to write the outputs")
+                        help="an archived forecast folder, e.g. live/2026_27/boston/2026-10-11, "
+                             "or live/2026_27/boston for the newest week")
+    parser.add_argument("--out", type=Path, default=Path("../output"),
+                        help="where to write the outputs (default ../output, which git ignores)")
     parser.add_argument("--backtest", type=Path, default=None,
                         help="backtest predictions.csv (default: the one meta.json names)")
     parser.add_argument("--weeks", type=int, default=2, help="weeks ahead to publish (default 2)")
-    parser.add_argument("--models", nargs="+", default=list(MODELS), choices=list(MODELS),
-                        help="models to publish and average (default: all three)")
+    parser.add_argument("--models", nargs="+", default=None, choices=list(MODELS),
+                        help="models to publish and average (default: every one the forecast has)")
     parser.add_argument("--neighborhood-model", default="GNN",
                         help="model drawn on the neighborhood figure (default GNN)")
     parser.add_argument("--add-forecast", nargs="+", type=Path, default=None, metavar="FILE",

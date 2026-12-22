@@ -670,3 +670,72 @@ h4 { font-size: 15px; margin: 18px 0 6px; color: var(--text-secondary); }
 .share-track { flex: 1; height: 8px; border-radius: 4px; background: var(--surface-0);
                border: 1px solid var(--border); overflow: hidden; }
 .share-bar { height: 100%; background: var(--sev); }
+
+/* Severity lines on the fan chart: the levels a week has to break through. */
+.chart .fan-sev { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 4 3; opacity: 0.8; }
+.chart .fan-sev-label { fill: var(--text-muted); font-size: 11px; }
+
+/* Recommendations tab. */
+.rec-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.rec-card { border: 1px solid var(--border); border-left: 4px solid var(--sev); border-radius: 10px;
+            padding: 10px 14px; background: var(--surface-1); cursor: pointer; }
+.rec-card:hover { border-color: var(--text-muted); border-left-color: var(--sev); }
+.rec-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.rec-name { font-weight: 650; font-size: 15px; }
+.rec-why { font-size: 13px; color: var(--text-secondary); margin: 6px 0 4px; }
+.rec-card ul { margin: 4px 0 0 18px; padding: 0; }
+.rec-card li { font-size: 13px; margin: 2px 0; }
+.rec-card .rec-new { font-weight: 600; }
+.rec-levels { font-size: 12px; color: var(--text-muted); margin-top: 6px; }
+.chart.map .area.tier-good { fill: var(--good); }
+.chart.map .area.tier-warning { fill: var(--warning); }
+.chart.map .area.tier-serious { fill: var(--serious); }
+.chart.map .area.tier-critical { fill: var(--critical); }
+.rec-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 6px 0 10px; }
+.basis-block .form-group { margin-bottom: 0; }
+
+/* ---- track record: WIS ---- */
+.section-h { margin-top: 28px; }
+.wis-table .wis-v { font-size: 15px; font-weight: 500; }
+.wis-table .wis-v.best, .wis-table td.best { font-weight: 700; }
+.wis-table .wis-k { font-size: 11px; color: var(--text-muted); text-transform: uppercase;
+                    letter-spacing: 0.04em; }
+.wis-table tr.ref-row td { color: var(--text-secondary); }
+.chart.wistime { max-width: 900px; }
+.chart.wistime .line { stroke-width: 1.75; }
+.chart.wistime .line.lead { stroke-width: 2.75; }
+@media (max-width: 600px) { .chart.wistime, .chart.lookback { min-width: 600px; } }
+.wis-map .chart.map { max-height: 460px; }
+.wis-map h4 { font-size: 13px; color: var(--text-secondary); margin: 10px 0 4px; }
+.wis-rank { list-style: none; margin: 0; padding: 0; }
+.wis-rank li { display: flex; justify-content: space-between; gap: 8px; padding: 5px 4px;
+               border-top: 1px solid var(--border); font-size: 13.5px; cursor: pointer; }
+.wis-rank li:hover, .wis-rank li.hover { background: var(--surface-0); }
+.wis-rank .val { font-variant-numeric: tabular-nums; font-weight: 600; }
+/* Look-back: a week inside the archived 95% range is a ring in the series colour;
+   outside, a red ring. The legend words carry the meaning too. */
+.chart .lb-hit  { fill: var(--surface-1); stroke: var(--s1); stroke-width: 2.5; }
+.chart .lb-miss { fill: var(--surface-1); stroke: var(--critical); stroke-width: 2.5; }
+.legend .sw-hit, .legend .sw-miss { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
+.legend .sw-hit  { border: 2.5px solid var(--s1); }
+.legend .sw-miss { border: 2.5px solid var(--critical); }
+.bt-table th:last-child, .bt-table td:last-child { min-width: 96px; }
+.bt-table .trust { white-space: normal; display: inline-block; line-height: 1.3; }
+/* Citywide / By neighborhood on the Track record: the radio buttons drawn as tabs. */
+.rec-tabs { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 20px; margin: 10px 0 4px;
+            border-bottom: 1px solid var(--border); }
+.rec-tabs .shiny-input-radiogroup { margin: 0; }
+.rec-tabs .shiny-input-radiogroup > label.control-label { display: none; }
+.rec-tabs .shiny-options-group { display: flex; gap: 2px; }
+.rec-tabs .radio-inline { margin: 0; padding: 0; position: relative; }
+.rec-tabs .radio-inline input { position: absolute; opacity: 0; pointer-events: none; }
+.rec-tabs .radio-inline span { display: inline-block; padding: 8px 16px; font-size: 14px; font-weight: 600;
+  color: var(--text-secondary); border: 1px solid transparent; border-bottom: none;
+  border-radius: 8px 8px 0 0; cursor: pointer; margin-bottom: -1px; }
+.rec-tabs .radio-inline span:hover { color: var(--text-primary); }
+.rec-tabs .radio-inline input:checked + span { color: var(--text-primary); background: var(--surface-1);
+  border-color: var(--border); border-bottom: 1px solid var(--surface-1); }
+.rec-tabs .radio-inline input:focus-visible + span { outline: 2px solid var(--s1); outline-offset: -2px; }
+.rec-tabs .shiny-panel-conditional .form-group { margin: 0 0 6px; }
+.rec-tabs .shiny-panel-conditional select { min-width: 220px; }
+.wis-rank li.selected { background: var(--surface-0); font-weight: 650; }

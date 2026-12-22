@@ -99,7 +99,7 @@ def plot_citywide(tables: dict, path: Path, history_weeks: int = HISTORY_WEEKS) 
     fc, obs, meta = tables["forecast"], tables["observed"], tables["meta"]
     models = list(dict.fromkeys(fc["model"]))
     city_obs = obs[obs["area"] == "Citywide"]
-    ncols = 2 if len(models) == 4 else len(models)
+    ncols = len(models) if len(models) < 4 else 2 if len(models) == 4 else 3
     nrows = -(-len(models) // ncols)
     fig, axes = plt.subplots(nrows, ncols, figsize=(5.2 * ncols, 3.4 * nrows), sharex=True,
                              sharey=True, squeeze=False)
@@ -116,7 +116,7 @@ def plot_citywide(tables: dict, path: Path, history_weeks: int = HISTORY_WEEKS) 
     axes.flat[0].set_ylim(0, top * 1.05)
     _dates(fig)
     for ax in axes[:, 0]:
-        ax.set_ylabel("Visits per 100,000", fontsize=9, color=INK)
+        ax.set_ylabel(meta.get("unit_short") or "Visits per 100,000", fontsize=9, color=INK)
     _header(fig, f"{meta.get('city') or 'Boston'} citywide flu forecast, from the week of "
                  f"{meta['origin']}",
             f"{meta['unit']}. Citywide = the average of the neighborhoods, each counting "

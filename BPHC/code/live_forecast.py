@@ -1,31 +1,37 @@
 """The live track: forecast 1-4 weeks past the newest week, archive it, score it later.
 
-    # refresh the data first (BPHC export, with weather), then
+    # refresh the data first (step 1 of BPHC/README.md), then
     python bphc_export_to_city.py --export "BPHC Dashboard Influenza Neighborhood.csv" --out live/boston
+    python prepare_sources.py --config sources.local.toml --out live      # or: internal sources
 
-    # every week: load the season's saved models (minutes; nothing is retrained)
-    python live_forecast.py run --city boston --models gnn_st lstm arima \
-        --models-dir ../models/2026_27/boston
+    # every week: load the season's saved models (minutes; nothing is retrained).
+    # All four models by default (gnn_st lstm colagnn arima); "avg", their average, and
+    # "persistence" (same as last week) are added to every forecast.
+    python live_forecast.py run --city boston --models-dir ../models/2026_27/boston
 
-    # once a season (heavy, ~2.5 h; usually done for you and shipped in ../models/;
-    # --models lstm arima adds to a folder that already holds gnn_st):
-    python live_forecast.py train --city boston --models gnn_st lstm arima --out ../models/2026_27/boston
+    # once a season (heavy, ~2.5 h; --models lstm colagnn arima adds to a folder that
+    # already holds gnn_st):
+    python live_forecast.py train --city boston --out ../models/2026_27/boston
+
+    # optional: what drove the graph model's forecast (drivers.csv in the newest week's
+    # folder; fills the site's "What's driving it" tab)
+    python live_forecast.py explain --city boston --models-dir ../models/2026_27/boston
 
     # all in one, retraining everything (~4 h; or AREAFLU_QUICK=1 for a quick test)
-    python live_forecast.py run --city boston --models gnn_st lstm arima
+    python live_forecast.py run --city boston
 
-    # or split up, to run the pieces in parallel (e.g. on a cluster):
+    # or split up, to run the pieces in parallel (e.g. the past-season backtest for a
+    # new data source, 12 parts of about 1-1.5 CPU-hours each):
     python live_forecast.py backtest-part --city boston --index 0..11
     python live_forecast.py forecast-part --city boston --horizon 1..4
     python live_forecast.py assemble --city boston
 
     python live_forecast.py score --city boston     # light: once new weeks arrive
 
-A copy of areaFluForecast's scripts/live_forecast.py (v1.3.0), standalone:
-it needs only the installed package. Two additions since that release, both also in
-the package's current script or meant for it: the pinned pre-season rates above, and a
-plain message, instead of a traceback, when the city folder from step 1 is missing.
-Left out: `explain` and the "avg" ensemble.
+A copy of areaFluForecast's scripts/live_forecast.py (the package's current script,
+which runs on release 1.3.1), standalone: it needs only the installed package. One
+addition: a plain message, instead of a traceback, when the city folder from step 1
+is missing.
 
 Layout under --root (default live/):
     <city>/                         the data, as export_sample.py --out writes it
@@ -35,16 +41,19 @@ Layout under --root (default live/):
                                     pinned_rates.csv (the pre-season weeks they learned from)
     <season>/<city>/<origin>/       one frozen folder per forecast: forecast.csv,
                                     forecast_flusight.csv, trust.md, rates_asof.csv, meta.json,
-                                    runtime.csv (seconds per model and horizon)
+                                    runtime.csv (seconds per model and horizon),
+                                    drivers.csv + drivers.json (`explain`)
     <season>/<city>/scores.csv      every archived forecast joined to what happened
 
 This track is separate from the paper's backtest: its forecasts are written once and
 never re-run, so the scores are a true prospective record. Persistence is forecast
-alongside the models so each week has its "same as last week" reference.
+alongside the models so each week has its "same as last week" reference, and "avg"
+(the four models' quantiles averaged, areafluforecast.ensemble) is added to every
+archive and backtest the four models are all in.
 
 With --models-dir, the weeks before the season start come from the folder's
-pinned_rates.csv, not the new export: BPHC keeps revising old weeks (a Fenway
-week from 2025 moved 4.0 -> 2.6 in a later download), and frozen models must see the
+pinned_rates.csv, not the new export: the source keeps revising old weeks (a Fenway
+week from 2025 moved 4.0 -> 2.6 in a later BPHC download), and frozen models must see the
 history they were trained on. Every week from the season start on comes from the new
 export, revisions included. Changed old weeks are listed and then ignored; a forecast only
 reads the last few weeks, so retraining for them is not worth it.
@@ -56,9 +65,9 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import tempfile
-import platform
 import time
 import warnings
 from concurrent.futures import ProcessPoolExecutor
@@ -72,8 +81,14 @@ import areafluforecast as af
 from areafluforecast.backtest import BacktestResult, combine
 from areafluforecast.configs import DEFAULT_MODELS, is_freezable
 from areafluforecast.engine import make_split, make_window
+from areafluforecast.ensemble import ENSEMBLE, backtest_with_average, with_average
 from areafluforecast.forecast import _trust
 from areafluforecast.scoring import add_cell_scores
+
+
+HORIZONS = (1, 2, 3, 4)
+PINNED = "pinned_rates.csv"
+SEASON_GLOB = "[0-9][0-9][0-9][0-9]_[0-9][0-9]"
 
 
 
@@ -99,10 +114,12 @@ def city_folder(args) -> Path:
     folder = Path(args.data or Path(args.root) / args.city)
     if not (folder / "city.json").is_file():
         # Added in the BPHC copy: the package would stop with a bare FileNotFoundError.
+        step1 = (f'    python bphc_export_to_city.py --export "BPHC Dashboard Influenza Neighborhood.csv"'
+                 f" --out {folder}\n" if args.city == "boston" else
+                 f"    python prepare_sources.py --config sources.local.toml --out {Path(args.root)}\n")
         raise SystemExit(
             f"No city data in {folder}/ (no city.json). Run step 1 first, from this same folder:\n"
-            f'    python bphc_export_to_city.py --export "BPHC Dashboard Influenza Neighborhood.csv"'
-            f" --out {folder}\n"
+            + step1 +
             "It writes the folder this command reads. If you already ran it somewhere else, run "
             "this from that folder, or pass the folder it wrote with --data.")
     return folder
@@ -162,8 +179,7 @@ def season_start(city: af.City) -> pd.Timestamp:
 
 
 def saved_models(models) -> list[str]:
-    """The models `train` saves and --models-dir loads: all but the baselines (ARIMA
-    keeps its chosen orders and refits on the new weeks, skipping the order search)."""
+    """The models `train` saves and --models-dir loads: all but the baselines."""
     return [m for m in models if is_freezable(af.resolve(m))]
 
 
@@ -283,7 +299,11 @@ def archive(args, city: af.City, table: pd.DataFrame, bt: BacktestResult, quick:
                          "pass --force only to replace a broken run.")
     ref = af.forecast(city, ("persistence",), horizons=HORIZONS, backtest=None, out_dir=None,
                       progress=False)
-    trust, notes = _trust(bt, list(args.models), HORIZONS)
+    # The average of the four models, when all four ran; scored in the backtest the same way.
+    table = with_average(table)
+    bt = backtest_with_average(bt)
+    models = [*args.models, *([ENSEMBLE] if ENSEMBLE in set(table["model"]) else [])]
+    trust, notes = _trust(bt, models, HORIZONS)
     table = pd.concat([table.drop(columns=["trust"], errors="ignore").merge(
                            trust, on=["model", "horizon"], how="left"),
                        ref.table.assign(trust="reference")], ignore_index=True)
@@ -301,6 +321,8 @@ def archive(args, city: af.City, table: pd.DataFrame, bt: BacktestResult, quick:
     (folder / "meta.json").write_text(json.dumps({
         "city": args.city, "label": city.label, "season": season,
         "origin": str(origin.date()), "horizons": list(HORIZONS), "models": list(args.models),
+        "ensemble": ({"name": ENSEMBLE, "members": list(DEFAULT_MODELS), "method": "quantile mean"}
+                     if ENSEMBLE in models else None),
         "backtest": str(bt.path), "backtest_seasons": bt.meta.get("season_labels"),
         "training": training_window(city, anchor=season_start(city) if frozen else None),
         "frozen_models": (json.loads((frozen / "manifest.json").read_text())
@@ -369,13 +391,11 @@ def train(args) -> None:
         out.mkdir(parents=True, exist_ok=True)
         for saved in fc.meta["saved_models"]:
             shutil.copy2(saved, out / Path(saved).name)
-    # The history these models learned from, so later exports' revisions to it don't
-    # stop the weekly run (see pin_history).
     if not (same_season and (out / PINNED).is_file()):
         city.rates.loc[city.rates.index < anchor].to_csv(out / PINNED, date_format="%Y-%m-%d")
     files = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(out.glob("*.pt"))}
     # Models trained in an earlier call stay listed: train can add models to a folder.
-    before = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
+    before = json.loads((out / "manifest.json").read_text()) if (out / "manifest.json").exists() else {}
     if before and before.get("anchor") != str(anchor.date()):
         before = {}
     trained = {**before.get("trained", {m: before.get("trained_through") for m in
@@ -443,6 +463,79 @@ def assemble(args) -> None:
     print(bt.report(show=False))
 
 
+def explain(args) -> None:
+    """What drove the graph model's forecast at every week since the season start, as
+    drivers.csv (+ drivers.json) beside the newest archived forecast. Weeks explained
+    in an earlier folder with the same saved models are copied from it, so each week
+    only the new origin is computed."""
+    from areafluforecast.drivers import METHOD
+    from areafluforecast.drivers import explain as explain_frozen
+
+    city = load(args)
+    frozen = check_models_dir(argparse.Namespace(**{**vars(args), "models": ["gnn_st"]}), city)
+    if frozen is None:
+        raise SystemExit("explain needs --models-dir: only saved models can be explained exactly.")
+    origin = city.rates.index.max()
+    season = season_of(city, origin)
+    archive_dir = Path(args.root) / season / args.city
+    folder = archive_dir / str(origin.date())
+    if not (folder / "meta.json").is_file():
+        raise SystemExit(f"{folder} has no forecast yet; run `live_forecast.py run` first.")
+    if not json.loads((folder / "meta.json").read_text()).get("frozen_models"):
+        raise SystemExit(f"{folder} was forecast by retraining, so the weights behind it were not "
+                         "saved and it can't be explained exactly. Forecast with --models-dir.")
+    if (folder / "drivers.csv").exists() and not args.force:
+        raise SystemExit(f"{folder / 'drivers.csv'} exists; pass --force to explain again.")
+    manifest = json.loads((frozen / "manifest.json").read_text())
+    key = {"method": METHOD, "seed": args.seed, "anchor": manifest["anchor"],
+           "files": {f"gnn_st_h{h}.pt": manifest["files"][f"gnn_st_h{h}.pt"] for h in HORIZONS}}
+
+    cached, source = pd.DataFrame(), None
+    for previous in sorted(archive_dir.glob("*/drivers.json"), reverse=True):
+        info = json.loads(previous.read_text())
+        if previous.parent != folder and {k: info.get(k) for k in key} == key:
+            cached = pd.read_csv(previous.parent / "drivers.csv", parse_dates=["origin_date",
+                                                                              "target_date"])
+            cached = cached[cached["origin_date"] < origin]
+            source = previous.parent.name
+            break
+    weeks = city.rates.index[(city.rates.index >= pd.Timestamp(manifest["anchor"])) &
+                             (city.rates.index <= origin)]
+    done = set(cached["origin_date"]) if len(cached) else set()
+    missing = [w for w in weeks if w not in done]
+    print(f"Explaining {len(missing)} origin(s)" +
+          (f"; {len(done)} reused from {source}" if done else ""), flush=True)
+    started = time.perf_counter()
+    new = explain_frozen(city, frozen, origins=missing, horizons=HORIZONS, seed=args.seed,
+                         n_perm={w: 256 if w == origin else 128 for w in missing})
+    seconds = time.perf_counter() - started
+
+    # The published median is the MC-Dropout mean; the gap to the explained
+    # (deterministic) forecast is its own row, so each waterfall ends on it.
+    published = pd.read_csv(folder / "forecast.csv", parse_dates=["origin_date"])
+    published = published[published["model"] == "gnn_st"].set_index(["horizon", "area"])["predicted"]
+    live = new[new["origin_date"] == origin].drop_duplicates(["horizon", "area"])
+    adjust = live.assign(driver="adjust", source_area="", se=0.0,
+                         value=[published[(h, a)] - out for h, a, out in
+                                zip(live["horizon"], live["area"], live["output"])])
+    table = pd.concat([cached, new, adjust], ignore_index=True)
+    rates = city.rates
+    table["actual"] = [rates.at[t, a] if t in rates.index else np.nan
+                       for t, a in zip(table["target_date"], table["area"].astype(str))]
+    table = table.sort_values(["origin_date", "horizon", "area", "driver", "source_area"])
+    table.to_csv(folder / "drivers.csv", index=False, float_format="%.4f",
+                 date_format="%Y-%m-%d")
+    (folder / "drivers.json").write_text(json.dumps({
+        **key, "n_perm": {"live": 256, "earlier": 128}, "origins": len(weeks),
+        "computed": [str(w.date()) for w in missing], "reused_from": source,
+        "seconds": round(seconds, 1), "machine": machine(),
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S")}, indent=2) + "\n")
+    gap = adjust["value"].abs().max()
+    print(f"Explained {len(missing)} origin(s) in {seconds:.0f}s; largest gap to the published "
+          f"median {gap:.3f}", flush=True)
+    print(f"Outputs: {folder / 'drivers.csv'}", flush=True)
+
+
 def score(args) -> None:
     root = Path(args.root)
     truth = af.load_city(city_folder(args), name=args.city, weather=False).rates
@@ -479,7 +572,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     commands = {"run": run, "train": train, "backtest-part": backtest_part,
-                "forecast-part": forecast_part, "assemble": assemble, "score": score}
+                "forecast-part": forecast_part, "assemble": assemble, "explain": explain,
+                "score": score}
     for name in commands:
         p = sub.add_parser(name)
         p.add_argument("--city", required=True)
@@ -491,8 +585,10 @@ def main() -> None:
         p.add_argument("--seasons", nargs="+", type=int,
                        help="trust-check seasons (default: the last 3 complete)")
         p.add_argument("--as-of", help="pretend the data ends this week (sanity checks)")
-        if name in ("run", "assemble"):
+        if name in ("run", "assemble", "explain"):
             p.add_argument("--force", action="store_true")
+        if name == "explain":
+            p.add_argument("--seed", type=int, default=0, help="seed for the sampled orderings")
         if name == "backtest-part":
             p.add_argument("--index", type=int, required=True)
         if name == "forecast-part":
@@ -501,7 +597,7 @@ def main() -> None:
             p.add_argument("--horizon", type=int, choices=HORIZONS,
                            help="train one horizon (one array task); default all four")
             p.add_argument("--out", help="default <root>/models/<season>/<city>")
-        if name in ("run", "forecast-part", "assemble"):
+        if name in ("run", "forecast-part", "assemble", "explain"):
             p.add_argument("--models-dir", help="load the models `train` saved here instead "
                            "of retraining them")
         if name == "run":

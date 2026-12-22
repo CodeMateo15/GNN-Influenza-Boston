@@ -18,6 +18,12 @@ import pandas as pd
 # OUTLOOK_DATA_DIR points the app (or export_html.py) at another published data
 # folder, laid out like data/: one subfolder per city.
 DATA_DIR = Path(os.environ.get("OUTLOOK_DATA_DIR") or Path(__file__).resolve().parents[1] / "data")
+# Several data sources for one city (BPHC's internal MAVEN / NSSP feeds, in the
+# offline site only): export_html.py builds the site once per source and sets these,
+# a JSON {key: label} of every source and the one being built. Unset, as on the
+# public site, there is one source and no "Data" control.
+SOURCES: dict[str, str] = json.loads(os.environ.get("OUTLOOK_SOURCES") or "{}")
+SOURCE: str | None = os.environ.get("OUTLOOK_SOURCE") or None
 QUANTILES = [f"q{q:.3f}" for q in (0.01, 0.025, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45,
                                    0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95,
                                    0.975, 0.99)]
@@ -46,7 +52,11 @@ CITY_INFO = {
         unit="emergency-department visits for flu-like illness per 100,000 residents",
         unit_short="visits per 100k", fmt="{:.1f}", min_change=2.0,
         source="Boston Public Health Commission, public influenza dashboard (weekly ED "
-               "visits for influenza-like illness by neighborhood)"),
+               "visits for influenza-like illness by neighborhood)",
+        # What the numbers count, in the app's sentences; a source's meta.json
+        # ("display") overrides these and the unit/source above (BPHC's own sources).
+        measure_noun="flu-like illness", indicator="ED visits for flu-like illness",
+        suppressed_note="Small counts are suppressed by BPHC and appear as “not reported”."),
     "chicago": dict(
         label="Chicago", area_word="ZIP code", areas_word="ZIP codes",
         unit="flu-like illness activity level, 1 (minimal) to 10 (very high)",
@@ -79,6 +89,13 @@ SEVERITY_Z = {"IT50": 0.0, "IT90": 1.2816, "IT98": 2.0537}
 # Seasons the lines are never fitted on: COVID-19 truncated 2019-20 and
 # suppressed the next two, as in the paper's severity analysis.
 COVID_SEASONS = ("2019-20", "2020-21", "2021-22")
+# The lines are fitted on the post-COVID seasons only (the paper's "post_covid"
+# set, 2022-23 on), rolled forward each year to every completed season since.
+FIRST_REFERENCE = "2022-23"
+# Which lines a week is rated against: one citywide set for every area (the
+# research plots' lines), or each area's own, fitted on its own weeks.
+BASES = {"city": "Citywide lines", "own": "Each neighborhood's own lines"}
+DEFAULT_BASIS = "city"
 MEM_POOL = 30  # values pooled across seasons, as the mem R package sizes it
 
 
@@ -106,6 +123,7 @@ class CityData:
     edges: list[tuple[str, str]]
     runtimes: pd.DataFrame | None = None  # seconds per model, horizon and weekly origin
     drivers: pd.DataFrame | None = None   # graph-model attributions, one row per driver
+    bt_area: pd.DataFrame | None = None   # backtest scores per area (stage.area_scores)
     _severity: dict = field(default_factory=dict, repr=False)  # thresholds, by area (None = city)
 
     # --- basics ------------------------------------------------------------
@@ -178,10 +196,10 @@ class CityData:
         return str(f["trust"].iloc[0]) if len(f) and "trust" in f else "not backtested"
 
     # --- context ---------------------------------------------------------------
-    def level(self, area: str | None, value: float) -> str | None:
-        """A week's level: against this area's intensity lines (the same ones the
-        Severity tab draws), or the city's fixed cut points where it publishes a
-        graded scale."""
+    def level(self, area: str | None, value: float, basis: str = DEFAULT_BASIS) -> str | None:
+        """A week's level: against the intensity lines `basis` picks (citywide, or
+        this area's own; the Severity tab draws both), or the city's fixed cut
+        points where it publishes a graded scale."""
         if value is None or not np.isfinite(value):
             return None
         if "fixed_levels" in self.info:
@@ -189,7 +207,7 @@ class CityData:
             return LEVELS[sum(value >= c for c in cuts)]
         if area is not None and area not in self.history.columns:
             return None
-        return self.severity_class(value, area)
+        return self.severity_class(value, area, basis)
 
     def seasons(self, series: pd.Series | None = None) -> dict[str, pd.Series]:
         """A weekly series (default: the citywide average) by week of season, per
@@ -299,19 +317,25 @@ class CityData:
     # --- how severe the season is ----------------------------------------------------
     # Citywide when `area` is None, otherwise against that area's own history.
     def reference_seasons(self, area: str | None = None) -> dict[str, pd.Series]:
-        """The seasons the intensity lines are fitted on: every earlier season with
-        data, less the COVID-19 ones."""
+        """The seasons the intensity lines are fitted on: every completed season
+        since COVID-19 (2022-23 on), as the paper's post-COVID set."""
         current = self.season_label(self.origin)
         series = self.seasons(None if area is None else self.history[area])
         return {label: s for label, s in series.items()
-                if label < current and label not in COVID_SEASONS}
+                if FIRST_REFERENCE <= label < current and label not in COVID_SEASONS}
 
-    def severity_thresholds(self, area: str | None = None) -> dict:
+    def severity_thresholds(self, area: str | None = None, basis: str = "own") -> dict:
         """Intensity thresholds by the moving epidemic method, following the mem R
         package's defaults as the paper does: pool each reference season's k
         highest weeks, k = round(30 / seasons); in logs, IT_p = exp(mean +
         t_p(m-1) * sqrt(1 + 1/m) * SD), the one-sided upper limit for one more
-        week, at CDC's levels (Vega et al. 2013; Biggerstaff et al. 2018)."""
+        week, at CDC's levels (Vega et al. 2013; Biggerstaff et al. 2018).
+
+        With basis "city" every area gets the citywide lines; with "own" (the
+        default here, so `severity_thresholds(area)` means that area's own lines)
+        each area gets lines fitted on its own weeks."""
+        if basis == "city":
+            area = None
         if area not in self._severity:
             ref = self.reference_seasons(area)
             k = max(1, round(MEM_POOL / len(ref)))
@@ -327,24 +351,27 @@ class CityData:
                 "its": {key: float(np.exp(mu + c * sigma) - shift) for key, c in mult.items()}}
         return self._severity[area]
 
-    def severity_class(self, value: float, area: str | None = None) -> str | None:
+    def severity_class(self, value: float, area: str | None = None,
+                       basis: str = DEFAULT_BASIS) -> str | None:
         if value is None or not np.isfinite(value):
             return None
-        its = self.severity_thresholds(area)["its"]
+        its = self.severity_thresholds(area, basis)["its"]
         return LEVELS[sum(value >= its[k] for k in SEVERITY_Z)]
 
-    def season_severity(self, area: str | None = None) -> pd.DataFrame:
-        """Every season's peak, when it came, and its class. `role` is "used" (in
-        the thresholds), "current", or "skipped"."""
+    def season_severity(self, area: str | None = None,
+                        basis: str = DEFAULT_BASIS) -> pd.DataFrame:
+        """Every season's peak, when it came, and its class against the lines
+        `basis` picks. `role` is "used" (in those lines), "current", or "skipped"."""
         series = (self.citywide() if area is None else self.history[area]).dropna()
-        used, current = self.reference_seasons(area), self.season_label(self.origin)
+        used = self.reference_seasons(None if basis == "city" else area)
+        current = self.season_label(self.origin)
         rows = []
         for label, s in self.seasons(series).items():
             year = int(label[:4])
             span = series[(series.index >= f"{year}-08-01") & (series.index < f"{year + 1}-08-01")]
             rows.append({"season": label, "peak": float(s.max()), "peak_week": int(s.idxmax()),
                          "peak_date": span.idxmax(), "weeks": len(s),
-                         "cls": self.severity_class(s.max(), area),
+                         "cls": self.severity_class(s.max(), area, basis),
                          "role": "current" if label == current else "used" if label in used
                          else "skipped"})
         return pd.DataFrame(rows).sort_values("season").reset_index(drop=True)
@@ -399,6 +426,8 @@ def _load(key: str) -> CityData | None:
     live = folder / "live_scores.csv"
     live_scores = (pd.read_csv(live, parse_dates=["origin_date", "target_date"], dtype={"area": str})
                    if live.exists() else None)
+    area_file = folder / "backtest_area_scores.csv"
+    bt_area = pd.read_csv(area_file, dtype={"area": str}) if area_file.exists() else None
     runtime = folder / "runtimes.csv"
     runtimes = pd.read_csv(runtime) if runtime.exists() else None
     trust_notes = [line[2:].strip() for line in (folder / "trust.md").read_text().splitlines()
@@ -409,11 +438,13 @@ def _load(key: str) -> CityData | None:
                            dtype={"area": str, "source_area": str}).fillna({"source_area": ""})
                if driver_file.exists() else None)
     city = CityData(
-        key=key, info=CITY_INFO[key], meta=meta, forecast=forecast, history=history,
+        key=key, info={**CITY_INFO[key], **(meta.get("display") or {})}, meta=meta,
+        forecast=forecast, history=history,
         comparison=pd.read_csv(folder / "backtest_comparison.csv"),
         bt_scores=pd.read_csv(folder / "backtest_scores.csv"), live_scores=live_scores,
         trust_notes=trust_notes, geo=json.loads((folder / "geo.json").read_text()),
-        edges=list(zip(edges["a"], edges["b"])), runtimes=runtimes, drivers=drivers)
+        edges=list(zip(edges["a"], edges["b"])), runtimes=runtimes, drivers=drivers,
+        bt_area=bt_area)
     return city
 
 
@@ -430,7 +461,8 @@ def flusight(city: CityData, model: str | None = None) -> pd.DataFrame:
                   value_vars=cols, var_name="q", value_name="value")
     return pd.DataFrame({
         "model": long["model"], "reference_date": long["origin_date"].dt.date,
-        "target": "wk inc flu rate" if city.key == "boston" else "wk ili activity level",
+        "target": (city.meta.get("display") or {}).get(
+            "flusight_target", "wk inc flu rate" if city.key == "boston" else "wk ili activity level"),
         "horizon": long["horizon"], "target_end_date": long["target_date"].dt.date,
         "location": long["area"], "output_type": "quantile",
         "output_type_id": long["q"].str[1:].astype(float), "value": long["value"].round(3),

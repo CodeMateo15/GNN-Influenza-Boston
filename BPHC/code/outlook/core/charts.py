@@ -74,6 +74,15 @@ class Frame:
         return "".join(parts)
 
 
+def ranges(r, fmt) -> str:
+    """A forecast row's likely (50%) and plausible (95%) ranges, for a tooltip."""
+    parts = []
+    if "q0.250" in r and "q0.750" in r:
+        parts.append(f"50%: {fmt(r['q0.250'])}–{fmt(r['q0.750'])}")
+    parts.append(f"95%: {fmt(r['lower'])}–{fmt(r['upper'])}")
+    return ", ".join(parts)
+
+
 def _path(points) -> str:
     pts = [(x, y) for x, y in points if np.isfinite(y)]
     return "M" + "L".join(f"{x:.1f},{y:.1f}" for x, y in pts) if pts else ""
@@ -88,11 +97,15 @@ def _band(fr: Frame, dates, lo, hi) -> str:
 # --- fan chart ---------------------------------------------------------------------
 
 def fan_chart(history: pd.Series, forecasts: dict[str, pd.DataFrame], *, unit: str, fmt,
-              weeks: int = 20, width: int = 760, height: int = 300, cap: float | None = None) -> str:
+              weeks: int = 20, width: int = 760, height: int = 300, cap: float | None = None,
+              lines: dict[str, float] | None = None) -> str:
     """Observed weeks, then each model's median for 1-4 weeks ahead. The first model
     in `forecasts` other than "same as last week" gets the 50% and 95% bands; the
     others are lines only, so the bands never pile up. "Same as last week" is a
-    yardstick (the latest week carried forward), so it never carries a range."""
+    yardstick (the latest week carried forward), so its range (used in scoring) is
+    not drawn.
+    `lines` (name -> value) are severity lines, drawn dashed across the chart; the
+    scale stretches to show the next one above the data when it is near."""
     origin = history.dropna().index.max()
     hist = history.loc[:origin].iloc[-weeks:]
     last = hist.dropna().iloc[-1]
@@ -103,9 +116,18 @@ def fan_chart(history: pd.Series, forecasts: dict[str, pd.DataFrame], *, unit: s
                               for m, f in forecasts.items() if len(f)])
     if cap:
         top = min(max(top, 1), cap)
+    above = [v for v in (lines or {}).values() if v > top]
+    if above and min(above) <= 1.6 * top:
+        top = min(above)
     fr = Frame(width, height, hist.index.min(), x1, top * 1.05)
     out = [f'<svg class="chart fan" viewBox="0 0 {width} {height}" role="img" '
            f'aria-label="Observed and forecast {esc(unit)}">', fr.grid(unit)]
+    for name, v in (lines or {}).items():
+        if 0 < v <= fr.ymax:
+            y = fr.y(v)
+            out.append(f'<line class="fan-sev" x1="{fr.l}" x2="{fr.w - fr.r}" y1="{y:.1f}" '
+                       f'y2="{y:.1f}"/><text class="fan-sev-label" x="{fr.w - fr.r - 2}" '
+                       f'y="{y - 4:.1f}" text-anchor="end">{esc(name.lower())} {esc(fmt(v))}</text>')
     out.append(f'<line class="today" x1="{fr.x(origin):.1f}" x2="{fr.x(origin):.1f}" y1="{fr.t}" '
                f'y2="{fr.y(0):.1f}"/><text class="today-label" x="{fr.x(origin) + 4:.1f}" '
                f'y="{fr.t + 10}">latest data</text>')
@@ -138,7 +160,7 @@ def fan_chart(history: pd.Series, forecasts: dict[str, pd.DataFrame], *, unit: s
                 r = row.iloc[0]
                 lines.append(f"{MODEL_SHORT.get(model, model)}: {fmt(r['predicted'])}"
                              + ("" if model == "persistence"
-                                else f" (95%: {fmt(r['lower'])}–{fmt(r['upper'])})"))
+                                else f" ({ranges(r, fmt)})"))
         x = fr.x(d)
         out.append(f'<g class="col" data-tip="{esc(chr(10).join(lines))}">'
                    f'<rect class="hit" x="{x - step / 2:.1f}" y="{fr.t}" width="{step:.1f}" height="{fr.y(0) - fr.t:.1f}"/>'
@@ -215,7 +237,9 @@ def bins_for(values: list[float], cap: float | None = None) -> list[float]:
 
 def choropleth(geo: dict, values: dict[str, float], edges: list[float], *, tips: dict[str, str],
                selected: str | None = None, input_id: str = "area_click",
-               labels: dict[str, tuple[float, float, str]] | None = None) -> str:
+               labels: dict[str, tuple[float, float, str]] | None = None,
+               classes: dict[str, str] | None = None) -> str:
+    """`classes` (area -> CSS class) replaces the value bins, for a categorical map."""
     vb = geo["viewBox"]
     out = [f'<svg class="chart map" viewBox="{vb}" role="img" aria-label="Map">']
     if geo.get("context"):
@@ -223,6 +247,8 @@ def choropleth(geo: dict, values: dict[str, float], edges: list[float], *, tips:
     for area, shape in geo["areas"].items():
         v = values.get(area, np.nan)
         cls = "bna" if not np.isfinite(v) else f"b{sum(v > e for e in edges)}"
+        if classes is not None:
+            cls = classes.get(area, "bna")
         sel = " selected" if area == selected else ""
         out.append(f'<path class="area {cls}{sel}" d="{shape["d"]}" fill-rule="evenodd" '
                    f'data-area="{esc(area)}" data-input="{input_id}" data-tip="{esc(tips.get(area, area))}" '
@@ -292,7 +318,9 @@ def coverage_dots(table: pd.DataFrame, width=560, height=None) -> str:
     """How often the truth fell inside the 50% and the 95% range, per model and
     horizon. A hollow ring marks the 50% range, a filled dot the 95% range; each
     has its own target line. Rows are model x horizon."""
-    rows = table.sort_values(["model", "horizon"])
+    order = list(MODEL_CLASS)
+    rows = (table.assign(_o=table["model"].map(lambda m: order.index(m) if m in order else 99))
+            .sort_values(["_o", "horizon"]))
     has50 = "coverage50" in rows and rows["coverage50"].notna().any()
     height = height or 30 + 22 * len(rows)
     l, r = 200, 24
@@ -323,6 +351,134 @@ def coverage_dots(table: pd.DataFrame, width=560, height=None) -> str:
         if p50 is not None:
             out.append(f'<circle class="ring {cls}" cx="{X(p50):.1f}" cy="{y}" r="5"/>')
         out.append(f'<circle class="dot {cls}" cx="{X(p95):.1f}" cy="{y}" r="5"/></g>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def _model_order(models) -> list[str]:
+    """Reference first (drawn underneath), then the catalogue order, graph model last
+    (drawn on top)."""
+    order = list(MODEL_CLASS)
+    ms = sorted(models, key=lambda m: order.index(m) if m in order else 99)
+    ms = [m for m in ms if m == "persistence"] + [m for m in ms if m not in ("persistence", "gnn_st")]
+    return ms + [m for m in models if m == "gnn_st"]
+
+
+def wis_timeline(table: pd.DataFrame, *, unit: str, width: int = 760, panel_h: int = 190) -> str:
+    """Mean WIS of each weekly forecast this season, one panel per weeks-ahead,
+    one line per model. `table` has model, horizon, origin_date and wis (already
+    averaged over areas). One y-scale for every panel, so the panels compare."""
+    horizons = sorted(int(h) for h in table["horizon"].unique())
+    origins = sorted(table["origin_date"].unique())
+    if not horizons or not origins:
+        return ""
+    cols = 2
+    rows_n = math.ceil(len(horizons) / cols)
+    pw = width / cols
+    height = rows_n * panel_h
+    ticks = nice_ticks(float(table["wis"].max()) * 1.05)
+    ymax = ticks[-1]
+    x0, x1 = pd.Timestamp(origins[0]), pd.Timestamp(origins[-1])
+    span = max((x1 - x0).days, 1)
+    models = _model_order(list(table["model"].unique()))
+    out = [f'<svg class="chart wistime" viewBox="0 0 {width} {height}" role="img" '
+           f'aria-label="Weighted interval score of each weekly forecast this season">']
+    for i, h in enumerate(horizons):
+        ox, oy = (i % cols) * pw, (i // cols) * panel_h
+        l, r, t, b = ox + 40, ox + pw - 14, oy + 24, oy + panel_h - 24
+        X = lambda d: l + (pd.Timestamp(d) - x0).days / span * (r - l)
+        Y = lambda v: b - v / ymax * (b - t)
+        out.append(f'<text class="direct" x="{l}" y="{oy + 14}">{h} week{"s" if h > 1 else ""} ahead</text>')
+        for v in ticks:
+            out.append(f'<line class="grid" x1="{l}" x2="{r}" y1="{Y(v):.1f}" y2="{Y(v):.1f}"/>'
+                       f'<text class="tick" x="{l - 6}" y="{Y(v) + 4:.1f}" text-anchor="end">{_fmt_tick(v)}</text>')
+        out.append(f'<line class="axis" x1="{l}" x2="{r}" y1="{b:.1f}" y2="{b:.1f}"/>')
+        labelled = origins if len(origins) <= 6 else origins[::max(1, len(origins) // 4)]
+        for d in labelled:
+            out.append(f'<text class="tick" x="{X(d):.1f}" y="{b + 15:.1f}" text-anchor="middle">{_date(d)}</text>')
+        sub = table[table["horizon"] == h]
+        for m in models:
+            s = sub[sub["model"] == m].sort_values("origin_date")
+            if s.empty:
+                continue
+            cls = MODEL_CLASS.get(m, "s1")
+            pts = [(X(d), Y(v)) for d, v in zip(s["origin_date"], s["wis"])]
+            out.append(f'<path class="line {cls}{" lead" if m == "gnn_st" else ""}" d="{_path(pts)}"/>')
+            if m == "gnn_st":
+                out += [f'<circle class="dot {cls}" cx="{x:.1f}" cy="{y:.1f}" r="3"/>' for x, y in pts]
+        step = (r - l) / max(len(origins) - 1, 1)
+        for d in origins:
+            at = sub[sub["origin_date"] == d].set_index("model")["wis"]
+            if at.empty:
+                continue
+            lines = [f"Forecast of {_date(d)}, {h} wk ahead", f"WIS ({unit}), lower is better:"]
+            lines += [f"{MODEL_SHORT.get(m, m)}: {v:.2f}" for m, v in at.sort_values().items()]
+            x = X(d)
+            out.append(f'<g class="col" data-tip="{esc(chr(10).join(lines))}">'
+                       f'<rect class="hit" x="{x - step / 2:.1f}" y="{t}" width="{step:.1f}" height="{b - t:.1f}"/>'
+                       f'<line class="guide" x1="{x:.1f}" x2="{x:.1f}" y1="{t}" y2="{b:.1f}"/></g>')
+    out.append("</svg>")
+    return "".join(out)
+
+
+def lookback(history: pd.Series, rows: pd.DataFrame, ref: pd.DataFrame | None, origin, *,
+             unit: str, fmt, width: int = 760, height: int = 280, before: int = 8) -> str:
+    """What an archived forecast said against what then happened: the reported
+    line through the weeks it covered, the forecast median with its 95% range from
+    the origin, and each target week marked inside or outside that range. `ref` is
+    "same as last week" for the same origin, drawn as a line for comparison."""
+    origin = pd.Timestamp(origin)
+    x1 = max(pd.Timestamp(rows["target_date"].max()), origin)
+    hist = history.loc[origin - pd.Timedelta(weeks=before):x1]
+    seen = hist.loc[:origin].dropna()
+    last = seen.iloc[-1] if len(seen) else np.nan
+    top = max([hist.max(), rows["upper"].max(), rows["predicted"].max()])
+    fr = Frame(width, height, hist.index.min() if len(hist) else origin, x1, top * 1.05)
+    out = [f'<svg class="chart fan lookback" viewBox="0 0 {width} {height}" role="img" '
+           f'aria-label="An archived forecast against what was reported">', fr.grid(unit)]
+    out.append(f'<line class="today" x1="{fr.x(origin):.1f}" x2="{fr.x(origin):.1f}" y1="{fr.t}" '
+               f'y2="{fr.y(0):.1f}"/><text class="today-label" x="{fr.x(origin) + 4:.1f}" '
+               f'y="{fr.t + 10}">forecast made</text>')
+    rows = rows.sort_values("target_date")
+    dates = [origin] + list(rows["target_date"])
+    out.append(f'<path class="band95 s1" d="{_band(fr, dates, [last] + list(rows["lower"]), [last] + list(rows["upper"]))}"/>')
+    if ref is not None and len(ref):
+        ref = ref.sort_values("target_date")
+        rp = [(fr.x(d), fr.y(v)) for d, v in zip([origin] + list(ref["target_date"]),
+                                                  [last] + list(ref["predicted"]))]
+        out.append(f'<path class="line fc sref" d="{_path(rp)}"/>')
+    med = [(fr.x(d), fr.y(v)) for d, v in zip(dates, [last] + list(rows["predicted"]))]
+    out.append(f'<path class="line fc s1" d="{_path(med)}"/>')
+    out += [f'<circle class="dot s1" cx="{x:.1f}" cy="{y:.1f}" r="4"/>' for x, y in med[1:]]
+    out.append(f'<path class="line obs" d="{_path([(fr.x(d), fr.y(v)) for d, v in hist.items()])}"/>')
+    for row in rows.itertuples():
+        a = hist.get(pd.Timestamp(row.target_date), np.nan)
+        if not np.isfinite(a):
+            continue
+        cls = "lb-hit" if row.lower <= a <= row.upper else "lb-miss"
+        out.append(f'<circle class="{cls}" cx="{fr.x(row.target_date):.1f}" cy="{fr.y(a):.1f}" r="5.5"/>')
+    weeks = list(hist.index) + [d for d in rows["target_date"] if d not in hist.index]
+    step = (fr.x(weeks[1]) - fr.x(weeks[0])) if len(weeks) > 1 else 20
+    for d in weeks:
+        d = pd.Timestamp(d)
+        lines = [f"Week of {_date(d)}"]
+        a = hist.get(d, np.nan)
+        lines.append(f"Reported: {fmt(a)}" if np.isfinite(a) else "Reported: not yet")
+        hit = rows[rows["target_date"] == d]
+        if len(hit):
+            r = hit.iloc[0]
+            lines.append(f"Graph model said {fmt(r['predicted'])} (95%: {fmt(r['lower'])}–{fmt(r['upper'])})")
+            if np.isfinite(a):
+                lines.append("Inside the 95% range" if r["lower"] <= a <= r["upper"]
+                             else "Outside the 95% range")
+            if ref is not None:
+                rr = ref[ref["target_date"] == d]
+                if len(rr):
+                    lines.append(f"Same as last week: {fmt(rr.iloc[0]['predicted'])}")
+        x = fr.x(d)
+        out.append(f'<g class="col" data-tip="{esc(chr(10).join(lines))}">'
+                   f'<rect class="hit" x="{x - step / 2:.1f}" y="{fr.t}" width="{step:.1f}" height="{fr.y(0) - fr.t:.1f}"/>'
+                   f'<line class="guide" x1="{x:.1f}" x2="{x:.1f}" y1="{fr.t}" y2="{fr.y(0):.1f}"/></g>')
     out.append("</svg>")
     return "".join(out)
 
@@ -612,11 +768,12 @@ def chance(p: float) -> str:
 
 def severity_strip(table: pd.DataFrame, its: dict[str, float], *, fmt, unit: str,
                    notes: dict[str, str] | None = None,
-                   outlook: tuple[float, float, float, str] | None = None,
+                   outlook: tuple | None = None,
                    width: int = 760) -> str:
     """Every season's peak week against the severity lines, the four classes as
     faint zones behind. The current season adds, hollow, the forecast's highest
-    median in the weeks ahead, with its 95% range: (median, low, high, when)."""
+    median in the weeks ahead, with its 95% range: (median, low, high, when), plus
+    optionally the 50% range's ends: (..., when, q25, q75)."""
     notes = notes or {}
     L, R, T, row_h, bar_h = 104, 96, 26, 26, 14
     n = len(table)
@@ -654,8 +811,11 @@ def severity_strip(table: pd.DataFrame, its: dict[str, float], *, fmt, unit: str
         if r.season in notes:
             lines.append(notes[r.season])
         if now and outlook:
-            med, lo, up, when = outlook
-            lines.append(f"Forecast high {when}: {fmt(med)} (95% range {fmt(lo)}–{fmt(up)})")
+            med, lo, up, when = outlook[:4]
+            mid50 = (f"50% range {fmt(outlook[4])}–{fmt(outlook[5])}, "
+                     if len(outlook) >= 6 else "")
+            lines.append(f"Forecast high {when}: {fmt(med)} ({mid50}95% range "
+                         f"{fmt(lo)}–{fmt(up)})")
         end = X(r.peak)
         parts = [f'<g class="sev-row{" now" if now else ""}" data-tip="{esc(chr(10).join(lines))}">',
                  f'<rect class="hit" x="0" y="{y}" width="{width}" height="{row_h}"/>',
@@ -709,9 +869,10 @@ def odds_grid(probs: pd.DataFrame, weeks: list[str], *, width: int = 560) -> str
 
 
 def severity_grid(tables: dict[str, pd.DataFrame], *, names: dict[str, str], fmt, unit: str,
-                  input_id: str, selected: str | None = None, width: int = 760) -> str:
+                  input_id: str, selected: str | None = None, width: int = 760,
+                  against: str = "its own lines") -> str:
     """Neighborhoods x seasons: each cell is that season's class against the
-    neighborhood's own lines. `tables` is season_severity() per area; seasons left
+    neighborhood's own lines, or the citywide ones (`against` says which). `tables` is season_severity() per area; seasons left
     out of the lines are left out here too, and the current one reads "so far"."""
     first = next(iter(tables.values()))
     seasons = list(first.loc[first["role"] != "skipped", "season"])
@@ -720,7 +881,7 @@ def severity_grid(tables: dict[str, pd.DataFrame], *, names: dict[str, str], fmt
     height = T + row_h * len(tables) + 6
     short = {lvl: abbr for lvl, abbr in zip(LEVELS, ("L", "M", "H", "VH"))}
     out = [f'<svg class="chart matrix sevgrid" viewBox="0 0 {width} {height}" role="img" '
-           f'aria-label="Each neighborhood\'s seasons against its own severity lines">']
+           f'aria-label="Each neighborhood\'s seasons against {esc(against)}">']
     for j, s in enumerate(seasons):
         now = j == len(seasons) - 1 and first.iloc[-1]["role"] == "current"
         out.append(f'<text class="col-head{" strong" if now else ""}" x="{L + (j + 0.5) * cw:.1f}" '
@@ -738,8 +899,8 @@ def severity_grid(tables: dict[str, pd.DataFrame], *, names: dict[str, str], fmt
                 continue
             r = rows.loc[s]
             now = r["role"] == "current"
-            tip = (f"{names[area]}, {s}{', so far' if now else ''}\n{r['cls']} against its own "
-                   f"lines\nPeak {fmt(r['peak'])} {unit}, week of {_date(r['peak_date'])}")
+            tip = (f"{names[area]}, {s}{', so far' if now else ''}\n{r['cls']} against {against}"
+                   f"\nPeak {fmt(r['peak'])} {unit}, week of {_date(r['peak_date'])}")
             out.append(f'<g data-tip="{esc(tip)}"><rect class="odds-cell sev-{LEVEL_STATUS[r["cls"]]}'
                        f'{" now" if now else ""}" x="{L + j * cw + 2:.1f}" y="{y + 2}" '
                        f'width="{cw - 4:.1f}" height="{row_h - 4}" rx="3"/><text class="odds-val" '

@@ -1,0 +1,58 @@
+# BPHC's own data sources for prepare_sources.py (and the local aggregator).
+#
+# Copy this file to sources.local.toml (git ignores it) and fill in the real
+# folders there. Never put real paths, server names or file names in this
+# example file: the repository is public.
+#
+#     cp sources.example.toml sources.local.toml
+#
+# Each source has two halves:
+# - raw_* settings: read only by aggregate.local.py, the script on the BPHC
+#   computer that counts the case-level files (one row per case) into weekly
+#   counts per ZIP code. It is never committed; SOURCES_SETUP.md says how to
+#   write it.
+# - everything else: read by prepare_sources.py, which only ever sees the
+#   weekly counts file (week, area, count).
+
+[defaults]
+population = "population.csv"            # residents per neighborhood (2023 ACS, by ZIP)
+zip_map = "zip_to_area.csv"              # ZIP code -> BPHC neighborhood
+zip_map_local = "zip_to_area.local.csv"  # optional: ZIPs to add or override
+
+[sources.maven_flu]
+label = "MAVEN Flu"
+raw_folder = "/path/to/maven/files"     # the case-level files (aggregate.local.py only)
+raw_glob = "*"                           # which files in that folder (pick them apart if
+                                         # two sources share a folder)
+counts = "weekly/maven_flu.csv"          # weekly counts: aggregate.local.py writes, prepare_sources reads
+measure = "confirmed_rate"
+unit = "lab-confirmed influenza cases per 100,000 residents"
+unit_short = "cases per 100k"
+measure_noun = "confirmed flu"
+indicator = "lab-confirmed influenza cases (MAVEN)"
+source = "BPHC, MAVEN case surveillance: lab-confirmed influenza cases, counted per week and neighborhood"
+
+[sources.nssp_flu]
+label = "NSSP Flu"
+raw_folder = "/path/to/nssp-flu/files"
+raw_glob = "*"
+counts = "weekly/nssp_flu.csv"
+measure = "other"
+measure_note = "Emergency-department visits with an influenza diagnosis (NSSP syndromic surveillance)."
+unit = "ED visits with an influenza diagnosis per 100,000 residents"
+unit_short = "ED flu visits per 100k"
+measure_noun = "flu in emergency departments"
+indicator = "ED visits with an influenza diagnosis (NSSP)"
+source = "BPHC, NSSP syndromic surveillance: ED visits with an influenza diagnosis, counted per week and neighborhood"
+
+[sources.nssp_ili]
+label = "NSSP ILI"
+raw_folder = "/path/to/nssp-ili/files"
+raw_glob = "*"
+counts = "weekly/nssp_ili.csv"
+measure = "ed_ili_rate"
+unit = "ED visits for influenza-like illness per 100,000 residents"
+unit_short = "ED ILI visits per 100k"
+measure_noun = "flu-like illness"
+indicator = "ED visits for influenza-like illness (NSSP)"
+source = "BPHC, NSSP syndromic surveillance: ED visits for influenza-like illness, counted per week and neighborhood"
